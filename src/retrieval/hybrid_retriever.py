@@ -13,6 +13,17 @@ def _tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower())
 
 
+def _dedupe_preserve_order(ids: Sequence[str]) -> list[str]:
+    """Removes duplicate chunk_ids while keeping each ID's first (best) rank."""
+    seen: set[str] = set()
+    unique_ids: list[str] = []
+    for cid in ids:
+        if cid not in seen:
+            seen.add(cid)
+            unique_ids.append(cid)
+    return unique_ids
+
+
 def reciprocal_rank_fusion(
     rankings: Sequence[Sequence[str]],
     k: int = 60,
@@ -20,7 +31,8 @@ def reciprocal_rank_fusion(
     """Fuses multiple ranked lists of chunk_ids using Reciprocal Rank Fusion."""
     scores: dict[str, float] = defaultdict(float)
     for ranking in rankings:
-        for rank_idx, chunk_id in enumerate(ranking):
+        unique_ranking = _dedupe_preserve_order(ranking)
+        for rank_idx, chunk_id in enumerate(unique_ranking):
             scores[chunk_id] += 1.0 / (k + rank_idx + 1)
     return sorted(scores.items(), key=lambda item: item[1], reverse=True)
 
@@ -61,6 +73,10 @@ class HybridRetriever:
         corpus: dict[str, dict] = {}
         for chunk_id, doc_id, file_name, section_header, chunk_index, raw_text in rows:
             tokens = _tokenize(f"{file_name} {section_header} {raw_text}")
+            tf: dict[str, int] = defaultdict(int)
+            for tok in tokens:
+                tf[tok] += 1
+
             corpus[chunk_id] = {
                 "chunk_id": chunk_id,
                 "doc_id": doc_id,
@@ -69,13 +85,17 @@ class HybridRetriever:
                 "chunk_index": chunk_index,
                 "raw_text": raw_text,
                 "tokens": tokens,
-                "tf": defaultdict(int),
+                "tf": tf,
             }
-            for tok in tokens:
-                corpus[chunk_id]["tf"][tok] += 1
         return corpus
 
-    def _bm25_rank(self, query: str, top_n: int = 20, b: float = 0.75, k1: float = 1.5) -> list[str]:
+    def _bm25_rank(
+        self,
+        query: str,
+        top_n: int = 20,
+        b: float = 0.75,
+        k1: float = 1.5,
+    ) -> list[str]:
         q_tokens = _tokenize(query)
         if not q_tokens or not self._corpus:
             return []
@@ -89,10 +109,11 @@ class HybridRetriever:
                 df[tok] += 1
 
         scored: list[tuple[str, float]] = []
+        unique_q_tokens = set(q_tokens)
         for cid, item in self._corpus.items():
             dl = len(item["tokens"])
             score = 0.0
-            for tok in set(q_tokens):
+            for tok in unique_q_tokens:
                 if tok not in item["tf"]:
                     continue
                 tf = item["tf"][tok]
@@ -103,21 +124,45 @@ class HybridRetriever:
                 scored.append((cid, score))
 
         scored.sort(key=lambda x: x[1], reverse=True)
-        return [cid for cid, _ in scored[:top_n]]
+        return _dedupe_preserve_order([cid for cid, _ in scored[:top_n]])
 
-    def retrieve(self, query: str, limit: int = 5, candidate_k: int = 15) -> list[RetrievedChunk]:
+    def retrieve(
+        self,
+        query: str,
+        limit: int = 5,
+        candidate_k: int = 15,
+    ) -> list[RetrievedChunk]:
+        if limit <= 0:
+            return []
+
         vec_hits = self.vector_retriever.retrieve(query, limit=candidate_k)
-        vec_ids = [h.chunk_id for h in vec_hits]
-        bm25_ids = self._bm25_rank(query, top_n=candidate_k)
+        vec_ids = _dedupe_preserve_order([h.chunk_id for h in vec_hits])
+        bm25_ids = _dedupe_preserve_order(self._bm25_rank(query, top_n=candidate_k))
 
-        fused = reciprocal_rank_fusion([vec_ids, bm25_ids], k=self.rrf_k)[:limit]
-        vec_by_id = {h.chunk_id: h for h in vec_hits}
+        vec_id_set = set(vec_ids)
+        bm25_id_set = set(bm25_ids)
+        vec_by_id: dict[str, RetrievedChunk] = {}
+        for h in vec_hits:
+            if h.chunk_id not in vec_by_id:
+                vec_by_id[h.chunk_id] = h
+
+        fused = reciprocal_rank_fusion([vec_ids, bm25_ids], k=self.rrf_k)
 
         results: list[RetrievedChunk] = []
+        seen_chunk_ids: set[str] = set()
+
         for cid, rrf_score in fused:
+            if cid in seen_chunk_ids:
+                continue
+
+            sources: list[str] = []
+            if cid in vec_id_set:
+                sources.append("vector")
+            if cid in bm25_id_set:
+                sources.append("bm25")
+
             if cid in vec_by_id:
                 base = vec_by_id[cid]
-                sources = ["vector", "bm25"] if cid in bm25_ids else ["vector"]
                 results.append(
                     RetrievedChunk(
                         chunk_id=base.chunk_id,
@@ -130,6 +175,7 @@ class HybridRetriever:
                         sources=sources,
                     )
                 )
+                seen_chunk_ids.add(cid)
             elif cid in self._corpus:
                 item = self._corpus[cid]
                 results.append(
@@ -141,7 +187,12 @@ class HybridRetriever:
                         chunk_index=item["chunk_index"],
                         raw_text=item["raw_text"],
                         score=rrf_score,
-                        sources=["bm25"],
+                        sources=sources or ["bm25"],
                     )
                 )
+                seen_chunk_ids.add(cid)
+
+            if len(results) >= limit:
+                break
+
         return results
