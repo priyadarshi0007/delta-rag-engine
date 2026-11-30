@@ -5,6 +5,7 @@ from typing import Sequence
 
 from dotenv import load_dotenv
 
+from src.agents import HallucinationDetector, HallucinationReport
 from src.generation import GeminiGenerator, RAGResponse
 from src.retrieval import HybridRetriever, RetrievedChunk, VectorRetriever
 
@@ -46,6 +47,21 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.2,
         help="Generation temperature (default: 0.2).",
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Run HallucinationDetector to verify citations, contradictions, and confidence.",
+    )
+    parser.add_argument(
+        "--verifier-model",
+        default=None,
+        help="Model for HallucinationDetector (defaults to --model).",
+    )
+    parser.add_argument(
+        "--strict-grounding",
+        action="store_true",
+        help="If verification recommends 'abstain', replace answer with an abstention notice.",
     )
     parser.add_argument(
         "--show-context",
@@ -91,9 +107,25 @@ def _generate_with_fallback(
         return fallback.generate(query, chunks)
 
 
+def _apply_strict_grounding(resp: RAGResponse, report: HallucinationReport) -> RAGResponse:
+    if report.recommended_action == "abstain":
+        reason = report.summary or "The retrieved context does not sufficiently support a reliable answer."
+        abstention_answer = (
+            f"I cannot provide a verified answer based on the retrieved context. ({reason})"
+        )
+        return RAGResponse(
+            query=resp.query,
+            answer=abstention_answer,
+            model=resp.model,
+            citations=resp.citations,
+        )
+    return resp
+
+
 def _print_response(
     resp: RAGResponse,
     chunks: Sequence[RetrievedChunk],
+    report: HallucinationReport | None = None,
     show_context: bool = False,
 ) -> None:
     print(f"Model: {resp.model}")
@@ -110,6 +142,24 @@ def _print_response(
                 f"{citation.section_header} | chunk={citation.chunk_index} "
                 f"(score={citation.score:.4f})"
             )
+
+    if report is not None:
+        print("\n=== GROUNDING VERIFICATION ===")
+        print(f"Grounded           : {report.is_grounded}")
+        print(f"Confidence         : {report.confidence:.2f}")
+        print(f"Recommended Action : {report.recommended_action}")
+        if report.cited_indices:
+            print(f"Cited Sources      : {report.cited_indices}")
+        if report.invalid_citation_indices:
+            print(f"Invalid Citations  : {report.invalid_citation_indices}")
+        if report.unsupported_claims:
+            print(f"Unsupported Claims : {report.unsupported_claims}")
+        if report.citation_issues:
+            print(f"Citation Issues    : {report.citation_issues}")
+        if report.contradictions:
+            print(f"Contradictions     : {report.contradictions}")
+        if report.summary:
+            print(f"Summary            : {report.summary}")
 
     if show_context and chunks:
         print("\n=== RETRIEVED CONTEXT ===")
@@ -140,6 +190,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         temperature=args.temperature,
     )
 
+    report: HallucinationReport | None = None
+    if args.verify or args.strict_grounding:
+        verifier_model = args.verifier_model or args.model
+        detector = HallucinationDetector(
+            model=verifier_model,
+            fallback_model=args.fallback_model,
+        )
+        report = detector.verify(resp, chunks)
+        if args.strict_grounding:
+            resp = _apply_strict_grounding(resp, report)
+
     if args.as_json:
         payload = {
             "query": resp.query,
@@ -157,10 +218,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
                 for c in resp.citations
             ],
+            "verification": (
+                {
+                    "is_grounded": report.is_grounded,
+                    "confidence": report.confidence,
+                    "recommended_action": report.recommended_action,
+                    "cited_indices": report.cited_indices,
+                    "invalid_citation_indices": report.invalid_citation_indices,
+                    "unsupported_claims": report.unsupported_claims,
+                    "citation_issues": report.citation_issues,
+                    "contradictions": report.contradictions,
+                    "summary": report.summary,
+                }
+                if report is not None
+                else None
+            ),
         }
         print(json.dumps(payload, indent=2))
     else:
-        _print_response(resp=resp, chunks=chunks, show_context=args.show_context)
+        _print_response(
+            resp=resp,
+            chunks=chunks,
+            report=report,
+            show_context=args.show_context,
+        )
 
     return 0
 
