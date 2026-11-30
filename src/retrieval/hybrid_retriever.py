@@ -1,0 +1,147 @@
+from collections import defaultdict
+import re
+from typing import Sequence
+
+import duckdb
+
+from src.config import settings
+from src.retrieval.types import RetrievedChunk
+from src.retrieval.vector_retriever import VectorRetriever
+
+
+def _tokenize(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def reciprocal_rank_fusion(
+    rankings: Sequence[Sequence[str]],
+    k: int = 60,
+) -> list[tuple[str, float]]:
+    """Fuses multiple ranked lists of chunk_ids using Reciprocal Rank Fusion."""
+    scores: dict[str, float] = defaultdict(float)
+    for ranking in rankings:
+        for rank_idx, chunk_id in enumerate(ranking):
+            scores[chunk_id] += 1.0 / (k + rank_idx + 1)
+    return sorted(scores.items(), key=lambda item: item[1], reverse=True)
+
+
+class HybridRetriever:
+    """Combines VectorRetriever and lightweight BM25 lexical search via RRF."""
+
+    def __init__(
+        self,
+        vector_retriever: VectorRetriever | None = None,
+        duckdb_path: str | None = None,
+        rrf_k: int = 60,
+    ) -> None:
+        self.vector_retriever = vector_retriever or VectorRetriever(duckdb_path=duckdb_path)
+        self.duckdb_path = str(duckdb_path or settings.duckdb_path)
+        self.rrf_k = rrf_k
+        self._corpus = self._load_corpus()
+
+    def _load_corpus(self) -> dict[str, dict]:
+        con = duckdb.connect(self.duckdb_path, read_only=True)
+        try:
+            rows = con.execute(
+                """
+                SELECT
+                    c.chunk_id,
+                    c.doc_id,
+                    d.file_name,
+                    c.section_header,
+                    c.chunk_index,
+                    c.raw_text
+                FROM chunks c
+                JOIN documents d ON c.doc_id = d.doc_id
+                """
+            ).fetchall()
+        finally:
+            con.close()
+
+        corpus: dict[str, dict] = {}
+        for chunk_id, doc_id, file_name, section_header, chunk_index, raw_text in rows:
+            tokens = _tokenize(f"{file_name} {section_header} {raw_text}")
+            corpus[chunk_id] = {
+                "chunk_id": chunk_id,
+                "doc_id": doc_id,
+                "file_name": file_name,
+                "section_header": section_header,
+                "chunk_index": chunk_index,
+                "raw_text": raw_text,
+                "tokens": tokens,
+                "tf": defaultdict(int),
+            }
+            for tok in tokens:
+                corpus[chunk_id]["tf"][tok] += 1
+        return corpus
+
+    def _bm25_rank(self, query: str, top_n: int = 20, b: float = 0.75, k1: float = 1.5) -> list[str]:
+        q_tokens = _tokenize(query)
+        if not q_tokens or not self._corpus:
+            return []
+
+        n_docs = len(self._corpus)
+        avg_dl = sum(len(item["tokens"]) for item in self._corpus.values()) / n_docs or 1.0
+
+        df: dict[str, int] = defaultdict(int)
+        for item in self._corpus.values():
+            for tok in set(item["tokens"]):
+                df[tok] += 1
+
+        scored: list[tuple[str, float]] = []
+        for cid, item in self._corpus.items():
+            dl = len(item["tokens"])
+            score = 0.0
+            for tok in set(q_tokens):
+                if tok not in item["tf"]:
+                    continue
+                tf = item["tf"][tok]
+                idf = max(0.0, ((n_docs - df[tok] + 0.5) / (df[tok] + 0.5)))
+                denom = tf + k1 * (1.0 - b + b * (dl / avg_dl))
+                score += idf * ((tf * (k1 + 1.0)) / denom)
+            if score > 0.0:
+                scored.append((cid, score))
+
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return [cid for cid, _ in scored[:top_n]]
+
+    def retrieve(self, query: str, limit: int = 5, candidate_k: int = 15) -> list[RetrievedChunk]:
+        vec_hits = self.vector_retriever.retrieve(query, limit=candidate_k)
+        vec_ids = [h.chunk_id for h in vec_hits]
+        bm25_ids = self._bm25_rank(query, top_n=candidate_k)
+
+        fused = reciprocal_rank_fusion([vec_ids, bm25_ids], k=self.rrf_k)[:limit]
+        vec_by_id = {h.chunk_id: h for h in vec_hits}
+
+        results: list[RetrievedChunk] = []
+        for cid, rrf_score in fused:
+            if cid in vec_by_id:
+                base = vec_by_id[cid]
+                sources = ["vector", "bm25"] if cid in bm25_ids else ["vector"]
+                results.append(
+                    RetrievedChunk(
+                        chunk_id=base.chunk_id,
+                        doc_id=base.doc_id,
+                        file_name=base.file_name,
+                        section_header=base.section_header,
+                        chunk_index=base.chunk_index,
+                        raw_text=base.raw_text,
+                        score=rrf_score,
+                        sources=sources,
+                    )
+                )
+            elif cid in self._corpus:
+                item = self._corpus[cid]
+                results.append(
+                    RetrievedChunk(
+                        chunk_id=cid,
+                        doc_id=item["doc_id"],
+                        file_name=item["file_name"],
+                        section_header=item["section_header"],
+                        chunk_index=item["chunk_index"],
+                        raw_text=item["raw_text"],
+                        score=rrf_score,
+                        sources=["bm25"],
+                    )
+                )
+        return results
