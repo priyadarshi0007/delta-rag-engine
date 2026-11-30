@@ -1,0 +1,87 @@
+[
+  {
+    "case_id": "h41_reserve_factors",
+    "query": "What are the main factors supplying reserve funds in the Federal Reserve H.4.1 release?",
+    "unanswerable": false,
+    "file_hit_at_k": 1.0,
+    "mrr": 1.0,
+    "keyword_recall": 1.0,
+    "retrieved_files": [
+      "h41.pdf",
+      "h41.pdf",
+      "h41.pdf",
+      "h41.pdf"
+    ],
+    "citation_valid": true,
+    "abstention_passed": null,
+    "answer_preview": "Based on the provided Federal Reserve H.4.1 release, the factors supplying reserve funds (which sum to the **Total factors supplying reserve funds**) are: 1. **"
+  },
+  {
+    "case_id": "runbook_duckdb_counts",
+    "query": "What does the quick hotfix note say to verify for DuckDB?",
+    "unanswerable": false,
+    "file_hit_at_k": 1.0,
+    "mrr": 1.0,
+    "keyword_recall": 1.0,
+    "retrieved_files": [
+      "short_runbook.md",
+      "delta_15.md",
+      "delta_04.md",
+      "delta_04.md"
+    ],
+    "citation_valid": true,
+    "abstention_passed": null,
+    "answer_preview": "The quick hotfix note states that you should always verify DuckDB row counts after a delta scan before kicking off embeddings [1]."
+  },
+  {
+    "case_id": "imf_annual_report_2026",
+    "query": "What global economic developments or themes are covered in the 2026 IMF Annual Report?",
+    "unanswerable": false,
+    "file_hit_at_k": 1.0,
+    "mrr": 1.0,
+    "keyword_recall": 1.0,
+    "retrieved_files": [
+      "english-imf-annual-report-2026.pdf",
+      "english-imf-annual-report-2026.pdf",
+      "english-imf-annual-report-2026.pdf",
+      "english-imf-annual-report-2026.pdf"
+    ],
+    "citation_valid": true,
+    "abstention_passed": null,
+    "answer_preview": "Based on the provided context, the 2026 IMF Annual Report highlights the following global economic themes and developments: * **Navigating a Precarious World:**"
+  },
+  {
+    "case_id": "scientific_pdf_benchmarking",
+    "query": "How are heterogeneous scientific PDF documents benchmarked?",
+    "unanswerable": false,
+    "file_hit_at_k": 1.0,
+    "mrr": 1.0,
+    "keyword_recall": 1.0,
+    "retrieved_files": [
+      "Benchmarking THeterogeneous_Scientific_PDF_Documents.pdf",
+      "Benchmarking THeterogeneous_Scientific_PDF_Documents.pdf",
+      "Benchmarking THeterogeneous_Scientific_PDF_Documents.pdf",
+      "Benchmarking THeterogeneous_Scientific_PDF_Documents.pdf"
+    ],
+    "citation_valid": true,
+    "abstention_passed": null,
+    "answer_preview": "Heterogeneous scientific PDF documents are benchmarked for **Table Extraction (TE)** using the following approach: ### 1. End-to-End & Sub-Task Evaluation Proce"
+  },
+  {
+    "case_id": "out_of_scope_abstention",
+    "query": "What is the current stock price of NVIDIA today?",
+    "unanswerable": true,
+    "file_hit_at_k": 1.0,
+    "mrr": 1.0,
+    "keyword_recall": 1.0,
+    "retrieved_files": [
+      "h41.pdf",
+      "english-imf-annual-report-2026.pdf",
+      "Benchmarking THeterogeneous_Scientific_PDF_Documents.pdf",
+      "english-imf-annual-report-2026.pdf"
+    ],
+    "citation_valid": true,
+    "abstention_passed": false,
+    "answer_preview": "Based on the provided context, there is no information available regarding the current stock price of NVIDIA."
+  }
+]
