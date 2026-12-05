@@ -1,10 +1,12 @@
 from collections import defaultdict
+from dataclasses import replace
 import re
 from typing import Sequence
 
 import duckdb
 
 from src.config import settings
+from src.retrieval.reranker_base import BaseReranker, CandidateChunk
 from src.retrieval.types import RetrievedChunk
 from src.retrieval.vector_retriever import VectorRetriever
 
@@ -38,17 +40,19 @@ def reciprocal_rank_fusion(
 
 
 class HybridRetriever:
-    """Combines VectorRetriever and lightweight BM25 lexical search via RRF."""
+    """Combines VectorRetriever and BM25 lexical search via RRF, with optional reranking."""
 
     def __init__(
         self,
         vector_retriever: VectorRetriever | None = None,
         duckdb_path: str | None = None,
         rrf_k: int = 60,
+        reranker: BaseReranker | None = None,
     ) -> None:
         self.vector_retriever = vector_retriever or VectorRetriever(duckdb_path=duckdb_path)
         self.duckdb_path = str(duckdb_path or settings.duckdb_path)
         self.rrf_k = rrf_k
+        self.reranker = reranker
         self._corpus = self._load_corpus()
 
     def _load_corpus(self) -> dict[str, dict]:
@@ -126,18 +130,55 @@ class HybridRetriever:
         scored.sort(key=lambda x: x[1], reverse=True)
         return _dedupe_preserve_order([cid for cid, _ in scored[:top_n]])
 
+    def _to_retrieved_chunk(
+        self,
+        chunk_id: str,
+        rrf_score: float,
+        sources: list[str],
+        vec_by_id: dict[str, RetrievedChunk],
+    ) -> RetrievedChunk | None:
+        if chunk_id in vec_by_id:
+            base = vec_by_id[chunk_id]
+            return RetrievedChunk(
+                chunk_id=base.chunk_id,
+                doc_id=base.doc_id,
+                file_name=base.file_name,
+                section_header=base.section_header,
+                chunk_index=base.chunk_index,
+                raw_text=base.raw_text,
+                score=rrf_score,
+                sources=sources,
+            )
+        if chunk_id in self._corpus:
+            item = self._corpus[chunk_id]
+            return RetrievedChunk(
+                chunk_id=chunk_id,
+                doc_id=item["doc_id"],
+                file_name=item["file_name"],
+                section_header=item["section_header"],
+                chunk_index=item["chunk_index"],
+                raw_text=item["raw_text"],
+                score=rrf_score,
+                sources=sources or ["bm25"],
+            )
+        return None
+
     def retrieve(
         self,
         query: str,
         limit: int = 5,
-        candidate_k: int = 15,
+        candidate_k: int = 20,
+        reranker: BaseReranker | None = None,
     ) -> list[RetrievedChunk]:
         if limit <= 0:
             return []
 
-        vec_hits = self.vector_retriever.retrieve(query, limit=candidate_k)
+        active_reranker = reranker if reranker is not None else self.reranker
+        pool_k = max(candidate_k, limit * 3) if active_reranker is not None else max(candidate_k, limit)
+
+        vec_hits = self.vector_retriever.retrieve(query, limit=pool_k)
         vec_ids = _dedupe_preserve_order([h.chunk_id for h in vec_hits])
-        bm25_ids = _dedupe_preserve_order(self._bm25_rank(query, top_n=candidate_k))
+        bm25_ids = _dedupe_preserve_order(self._bm25_rank(query, top_n=pool_k))
 
         vec_id_set = set(vec_ids)
         bm25_id_set = set(bm25_ids)
@@ -148,51 +189,63 @@ class HybridRetriever:
 
         fused = reciprocal_rank_fusion([vec_ids, bm25_ids], k=self.rrf_k)
 
-        results: list[RetrievedChunk] = []
+        rrf_candidates: list[RetrievedChunk] = []
         seen_chunk_ids: set[str] = set()
-
         for cid, rrf_score in fused:
             if cid in seen_chunk_ids:
                 continue
-
             sources: list[str] = []
             if cid in vec_id_set:
                 sources.append("vector")
             if cid in bm25_id_set:
                 sources.append("bm25")
 
-            if cid in vec_by_id:
-                base = vec_by_id[cid]
-                results.append(
-                    RetrievedChunk(
-                        chunk_id=base.chunk_id,
-                        doc_id=base.doc_id,
-                        file_name=base.file_name,
-                        section_header=base.section_header,
-                        chunk_index=base.chunk_index,
-                        raw_text=base.raw_text,
-                        score=rrf_score,
-                        sources=sources,
-                    )
-                )
-                seen_chunk_ids.add(cid)
-            elif cid in self._corpus:
-                item = self._corpus[cid]
-                results.append(
-                    RetrievedChunk(
-                        chunk_id=cid,
-                        doc_id=item["doc_id"],
-                        file_name=item["file_name"],
-                        section_header=item["section_header"],
-                        chunk_index=item["chunk_index"],
-                        raw_text=item["raw_text"],
-                        score=rrf_score,
-                        sources=sources or ["bm25"],
-                    )
-                )
+            chunk = self._to_retrieved_chunk(cid, rrf_score, sources, vec_by_id)
+            if chunk is not None:
+                rrf_candidates.append(chunk)
                 seen_chunk_ids.add(cid)
 
-            if len(results) >= limit:
+            if len(rrf_candidates) >= pool_k:
                 break
 
-        return results
+        if active_reranker is None or not rrf_candidates:
+            return rrf_candidates[:limit]
+
+        rerank_inputs = [
+            CandidateChunk(
+                chunk_id=c.chunk_id,
+                doc_id=c.doc_id,
+                file_name=c.file_name,
+                raw_text=c.raw_text,
+                rrf_score=c.score,
+                metadata={
+                    "section_header": c.section_header,
+                    "chunk_index": c.chunk_index,
+                    "sources": list(c.sources),
+                },
+            )
+            for c in rrf_candidates
+        ]
+
+        reranked = active_reranker.rerank(query=query, candidates=rerank_inputs, top_n=limit)
+        by_id = {c.chunk_id: c for c in rrf_candidates}
+
+        final_results: list[RetrievedChunk] = []
+        for item in reranked:
+            orig = by_id.get(item.chunk_id)
+            if orig is None:
+                continue
+            updated_sources = list(orig.sources)
+            if item.rerank_score is not None and "reranked" not in updated_sources:
+                updated_sources.append("reranked")
+
+            final_score = item.rerank_score if item.rerank_score is not None else orig.score
+            final_results.append(
+                replace(
+                    orig,
+                    score=final_score,
+                    sources=updated_sources,
+                )
+            )
+
+        return final_results

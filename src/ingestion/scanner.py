@@ -5,7 +5,17 @@ from typing import Iterator
 from src.config import settings
 from src.storage.catalog import CatalogStore
 
-SUPPORTED_EXTENSIONS = {".pdf", ".md", ".markdown", ".txt"}
+SUPPORTED_EXTENSIONS = {
+    ".pdf",
+    ".md",
+    ".markdown",
+    ".txt",
+    ".docx",
+    ".pptx",
+    ".jpg",
+    ".jpeg",
+    ".png",
+}
 
 
 def compute_sha256(file_path: Path, chunk_size: int = 8192) -> str:
@@ -25,7 +35,11 @@ def iter_source_files(source_dir: Path) -> Iterator[Path]:
     if not source_dir.exists():
         return
     for path in sorted(source_dir.rglob("*")):
-        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
+        if (
+            path.is_file()
+            and not path.name.startswith("~$")
+            and path.suffix.lower() in SUPPORTED_EXTENSIONS
+        ):
             yield path
 
 
@@ -77,3 +91,4 @@ def run_scan(source_dir: Path | None = None, db_path: Path | None = None) -> dic
 if __name__ == "__main__":
     result = run_scan()
     print(f"Scan complete: {result}")
+    
