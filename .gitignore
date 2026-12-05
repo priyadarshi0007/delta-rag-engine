@@ -11,3 +11,7 @@ build/
 venv/
 .DS_Store
 .vscode/launch.json
+storage/qdrant_local/
+data/raw/
+*.sqlite
+*.db
