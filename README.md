@@ -1,86 +1,79 @@
-# System Architecture
-
 ```mermaid
 flowchart TD
-    %% ==========================================
-    %% OFFLINE / INGESTION & INDEXING PIPELINE
-    %% ==========================================
-    subgraph INGEST ["1. Ingestion & Dual-Store Indexing (Offline / Batch)"]
+    subgraph INGEST["1. Ingestion & Dual-Store Indexing"]
         direction LR
-        SRC["Source Corpus\n(PDFs & Markdown\ne.g. h41.pdf, IMF 2026,\nshort_runbook.md, delta_01..15.md)"]
-        CHK["Section-Aware Chunker\n(file_name, section_header,\nchunk_index, raw_text)"]
-        EMB["Embedding Model\ngemini-embedding-001\n(768-dim dense vectors)"]
-        QDR[("Qdrant Vector Store\nstorage/qdrant\nCollection: delta_rag_chunks\nMetric: Cosine")]
-        DDB[("DuckDB Catalog\nstorage/catalog.duckdb\nTables: documents, chunks")]
+        SCN["Scanner (scanner.py)<br/>Walks data/raw (.pdf, .md, .txt, .docx, .pptx, .png/.jpg)<br/>Detects new / modified / unchanged"]
+        PRS["Parser (parser.py)<br/>Normalizes into ParsedBlock[]<br/>(pptx slides/tables/notes, vision diagram/OCR text)"]
+        CHK["Chunker (chunker.py)<br/>Token-bounded chunks<br/>(file_name, section_header, chunk_index, token_estimate)"]
+        EMB["GeminiEmbedder (embedder.py)<br/>gemini-embedding-001 (768-dim dense vectors)<br/>embed_documents / embed_query"]
+        IDX["Batch Indexer (run_index.py)<br/>Reads status='chunked', builds VectorChunkInput[]<br/>Upserts to Qdrant & marks 'indexed'"]
+        QDR[("Qdrant Vector Store<br/>VectorStore<br/>upsert_chunks / search<br/>Cosine similarity")]
+        DDB[("DuckDB Catalog<br/>CatalogStore<br/>Tables: documents, chunks<br/>discovered -> chunked -> indexed")]
 
-        SRC --> CHK
-        CHK --> EMB --> QDR
-        CHK --> DDB
+        SCN --> PRS --> CHK --> DDB
+        CHK --> EMB --> IDX --> QDR
+        IDX --> DDB
     end
 
-    %% ==========================================
-    %% QUERY-TIME EXECUTION PIPELINE
-    %% ==========================================
-    subgraph QUERY ["2. Query-Time Pipeline (src/cli.py)"]
+    subgraph QUERY["2. Query-Time RAG & Verification Pipeline"]
         direction TB
-        USR(["User Query via CLI\npython -m src.cli [flags] 'query'"])
+        USR(["User Question via Streamlit UI<br/>app.py (Tab 1: RAG Chat)<br/>session state + query_cache"])
 
-        subgraph RET ["Retrieval Layer (src/retrieval/)"]
+        subgraph RET["Hybrid Retrieval & Reranking"]
             direction LR
-            VEC["VectorRetriever\nEmbed query -> Qdrant top-K\n-> Hydrate text/meta from\nDuckDB (read_only=True)"]
-            BM25["BM25 Lexical Ranker\nTokenized corpus from DuckDB\n(TF saturation k1, len norm b)"]
-            RRF["Reciprocal Rank Fusion (RRF)\nscore = sum(1 / (k + rank))\nk=60, candidate_k > limit\nDedupe by chunk_id"]
-            CHUNKS["RetrievedChunk[]\n(unique chunk_id, score, sources)"]
+            VEC["Dense Vector Search<br/>GeminiEmbedder.embed_query()<br/>-> Qdrant ANN top-K"]
+            LEX["Lexical / Keyword Search<br/>DuckDB chunk text & metadata matching"]
+            RRF["Reciprocal Rank Fusion (RRF)<br/>Merges dense + lexical ranks<br/>over candidate_k pool"]
+            XENC["Cross-Encoder Reranker<br/>ms-marco-MiniLM-L-6-v2<br/>Scores (query, chunk) -> top-K"]
 
             VEC --> RRF
-            BM25 --> RRF
-            RRF --> CHUNKS
+            LEX --> RRF
+            RRF --> XENC
         end
 
-        subgraph GEN ["Generation Layer (src/generation/)"]
+        subgraph GEN["Grounded Generation (GeminiGenerator)"]
             direction LR
-            CTX["Context Formatter\nBuilds numbered [Source N]\nblocks + metadata"]
-            LLM["GeminiGenerator\nPrimary: gemini-3.5-flash\nFallback: gemini-3.7-flash\ntemp=0.2, retry + backoff"]
-            RESP["RAGResponse\n(query, answer, model,\ncitations[])"]
+            CTX["Numbered Context Builder<br/>[1], [2], ... chunks with<br/>file_name & section_header"]
+            LLM["Gemini Generator<br/>settings.llm_model (default: gemini-3.5-flash-lite)<br/>Grounded answer + citations"]
 
-            CTX --> LLM --> RESP
+            CTX --> LLM
         end
 
-        subgraph VER ["Phase 1 Agent Verification (src/agents/)"]
+        subgraph VER["Hallucination Audit & Revision"]
             direction LR
-            HDA["HallucinationDetector\n- Regex [N] index bounds check\n- JSON grounding & contradiction\n  audit (temp=0.0)\n- Confidence [0.0..1.0] &\n  recommended_action"]
-            STRICT{"--strict-grounding\n& action == 'abstain'?"}
-            ABS["Replace answer with\nverified abstention notice"]
+            HDA["HallucinationDetector<br/>Verifies claims & [N] citations<br/>against retrieved chunks<br/>Outputs status, confidence, summary"]
+            REV{"allow_revision &<br/>audit flagged?"}
+            FIX["Auto-Revision Pass<br/>Tightens/revises answer<br/>against source chunks"]
 
-            HDA --> STRICT
-            STRICT -- "Yes" --> ABS
-            STRICT -- "No / Pass" --> OUT
+            HDA --> REV
+            REV -- "Yes" --> FIX
+            REV -- "No / Pass" --> UI_OUT
         end
 
-        OUT(["Final CLI Output\nFormatted Text or --json\n(Answer, Citations,\nOptional Verification & Context)"])
+        UI_OUT(["Streamlit Chat Output<br/>Answer, Audit Metrics,<br/>Audit Summary & Cited Chunks"])
 
         USR --> VEC
-        USR --> BM25
-        CHUNKS --> CTX
-        RESP --> HDA
-        ABS --> OUT
+        USR --> LEX
+        XENC --> CTX
+        LLM --> HDA
+        FIX --> UI_OUT
     end
 
-    %% ==========================================
-    %% EVALUATION HARNESS
-    %% ==========================================
-    subgraph EVAL ["3. Evaluation Suite (src/eval/)"]
+    subgraph AGENT["3. Deep Concept Research Agent"]
         direction LR
-        DS["EvalCase Dataset\nAnswerable + Out-of-Scope\nabstention cases"]
-        RUN["runner.py\nVector vs. Hybrid\n--with-generation"]
-        MET["metrics.py\nFile Hit@k, MRR,\nKeyword Recall,\nCitation & Abstention checks"]
-        REP[("storage/eval_report.json")]
+        LCTX["Local Context Grounding<br/>build_local_context()<br/>Pulls top chunks from retriever"]
+        CEXT["ConceptExtractor<br/>Structured JSON (ConceptBundle)<br/>Extracts concepts + search_queries"]
+        WSRC["WebArticleSearcher<br/>Gemini + tools=[{'google_search': {}}]<br/>Extracts grounded web URLs & notes"]
+        ASUM["ArticleSummarizer<br/>Structured JSON (ArticleRecommendation[])<br/>Selects & summarizes articles/concept"]
+        CSUM["CodeClassSummarizer<br/>Python ast.parse() on src/*.py<br/>+ LLM -> ClassSummary[]"]
+        RPT["DeepResearchReport<br/>Rendered in app.py (Tab 2)<br/>with session research_cache"]
 
-        DS --> RUN --> MET --> REP
+        LCTX --> CEXT --> WSRC --> ASUM --> RPT
+        CEXT --> CSUM --> RPT
     end
 
-    DDB -. "Read-only hydration\n& BM25 corpus" .-> RET
-    QDR -. "ANN vector search" .-> VEC
-    RET -. "Benchmarked by" .-> EVAL
-    GEN -. "Evaluated when\n--with-generation" .-> EVAL
+    DDB -. "Chunk catalog & metadata" .-> RET
+    QDR -. "Vector search" .-> VEC
+    RET -. "Local context grounding" .-> LCTX
+    RPT -. "UI tab & cache" .-> USR
 ```
