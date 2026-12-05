@@ -1,106 +1,138 @@
-from collections import defaultdict
+import inspect
 from dotenv import load_dotenv
-from qdrant_client.models import Distance
 
 from src.config import settings
 from src.ingestion.embedder import GeminiEmbedder
 from src.storage.catalog import CatalogStore
 from src.storage.vector_store import VectorChunkInput, VectorStore
 
-COLLECTION_NAME = "delta_rag_chunks"
-VECTOR_DIM = 768
-EMBED_BATCH_SIZE = 32
-UPSERT_BATCH_SIZE = 100
+
+def _format_chunk_for_embedding(
+    file_name: str,
+    section_header: str,
+    raw_text: str,
+) -> str:
+    return f"[{file_name} | {section_header}] {raw_text}".strip()
 
 
-def _format_for_embedding(file_name: str, section_header: str, raw_text: str) -> str:
-    """Enriches chunk text with file and section context for stronger semantic retrieval."""
-    return f"File: {file_name} | Section: {section_header} | {raw_text}"
+def _build_embedder(embedding_model: str, vector_size: int) -> GeminiEmbedder:
+    sig = inspect.signature(GeminiEmbedder.__init__)
+    params = sig.parameters
+    kwargs = {}
+    if "model" in params:
+        kwargs["model"] = embedding_model
+    if "output_dimensionality" in params:
+        kwargs["output_dimensionality"] = vector_size
+    elif "dimensions" in params:
+        kwargs["dimensions"] = vector_size
+    return GeminiEmbedder(**kwargs)
 
 
-def index_chunked_documents(
-    collection_name: str = COLLECTION_NAME,
-    vector_dim: int = VECTOR_DIM,
-    qdrant_path: str = "storage/qdrant",
-) -> None:
+def _make_vector_chunk_input(
+    *,
+    chunk_id: str,
+    doc_id: str,
+    file_name: str,
+    chunk_index: int,
+    section_header: str,
+    raw_text: str,
+    token_estimate: int,
+    vector: list[float],
+) -> VectorChunkInput:
+    sig = inspect.signature(VectorChunkInput)
+    payload = {
+        "chunk_id": chunk_id,
+        "doc_id": doc_id,
+        "file_name": file_name,
+        "chunk_index": chunk_index,
+        "section_header": section_header,
+        "raw_text": raw_text,
+        "token_estimate": token_estimate,
+    }
+
+    kwargs = {}
+    for name, param in sig.parameters.items():
+        if name in ("id", "chunk_id"):
+            kwargs[name] = chunk_id
+        elif name in ("vector", "embedding", "values"):
+            kwargs[name] = vector
+        elif name in ("payload", "metadata"):
+            kwargs[name] = payload
+        elif name in payload:
+            kwargs[name] = payload[name]
+        elif param.default is inspect.Parameter.empty:
+            kwargs[name] = None
+
+    return VectorChunkInput(**kwargs)
+
+
+def index_chunked_documents(batch_size: int = 32) -> None:
     load_dotenv()
 
+    collection_name = getattr(settings, "qdrant_collection", "delta_rag_chunks")
+    vector_size = getattr(settings, "embedding_dimensions", 768)
+    embedding_model = getattr(settings, "embedding_model", "gemini-embedding-001")
+
     catalog = CatalogStore(settings.duckdb_path)
-    embedder = GeminiEmbedder(
-        model="gemini-embedding-001",
-        output_dimensionality=vector_dim,
-        batch_size=EMBED_BATCH_SIZE,
-    )
     vector_store = VectorStore(
+        path=settings.qdrant_path,
         collection_name=collection_name,
-        vector_size=vector_dim,
-        path=qdrant_path,
-        distance=Distance.COSINE,
+        vector_size=vector_size,
     )
+    embedder = _build_embedder(embedding_model=embedding_model, vector_size=vector_size)
 
     try:
-        rows = catalog.conn.execute(
-            """
-            SELECT
-                c.chunk_id,
-                c.doc_id,
-                d.file_name,
-                c.section_header,
-                c.chunk_index,
-                c.raw_text
-            FROM chunks c
-            JOIN documents d ON c.doc_id = d.doc_id
-            WHERE d.status = 'chunked'
-            ORDER BY d.file_name, c.chunk_index
-            """
-        ).fetchall()
+        chunked_docs = catalog.get_documents_by_status("chunked")
+        print(f"Documents to index: {len(chunked_docs)}")
 
-        if not rows:
-            print("No chunks with document status 'chunked' to index.")
-            print("Document status summary:", catalog.summary_counts())
-            return
+        for doc_id, _rel_file_path, file_name in chunked_docs:
+            rows = catalog.conn.execute(
+                """
+                SELECT chunk_id, chunk_index, section_header, raw_text, token_estimate
+                FROM chunks
+                WHERE doc_id = ?
+                ORDER BY chunk_index ASC
+                """,
+                [doc_id],
+            ).fetchall()
 
-        print(f"Found {len(rows)} chunks across 'chunked' documents to embed and index.")
+            if not rows:
+                catalog.update_document_status(doc_id, status="indexed")
+                print(f"  [OK] {file_name} -> 0 chunks (marked indexed)")
+                continue
 
-        enriched_texts = [
-            _format_for_embedding(file_name=r[2], section_header=r[3], raw_text=r[5])
-            for r in rows
-        ]
-        vectors = embedder.embed_documents(enriched_texts)
+            texts_to_embed = [
+                _format_chunk_for_embedding(file_name, section_header or "", raw_text or "")
+                for _chunk_id, _chunk_index, section_header, raw_text, _token_est in rows
+            ]
 
-        if len(vectors) != len(rows):
-            raise RuntimeError(
-                f"Embedding count mismatch: got {len(vectors)} vectors for {len(rows)} chunks."
-            )
+            vectors: list[list[float]] = []
+            for start in range(0, len(texts_to_embed), batch_size):
+                batch_texts = texts_to_embed[start : start + batch_size]
+                vectors.extend(embedder.embed_documents(batch_texts))
 
-        vector_inputs: list[VectorChunkInput] = []
-        chunks_by_doc: dict[str, int] = defaultdict(int)
-        doc_names: dict[str, str] = {}
-
-        for row, vec in zip(rows, vectors):
-            chunk_id, doc_id, file_name, section_header, chunk_index, _raw_text = row
-            vector_inputs.append(
-                VectorChunkInput(
-                    chunk_id=chunk_id,
-                    doc_id=doc_id,
-                    file_name=file_name,
-                    section_header=section_header,
-                    chunk_index=chunk_index,
-                    vector=vec,
+            items: list[VectorChunkInput] = []
+            for (chunk_id, chunk_index, section_header, raw_text, token_est), vec in zip(
+                rows, vectors
+            ):
+                items.append(
+                    _make_vector_chunk_input(
+                        chunk_id=chunk_id,
+                        doc_id=doc_id,
+                        file_name=file_name,
+                        chunk_index=chunk_index,
+                        section_header=section_header or "",
+                        raw_text=raw_text or "",
+                        token_estimate=token_est or 0,
+                        vector=vec,
+                    )
                 )
-            )
-            chunks_by_doc[doc_id] += 1
-            doc_names[doc_id] = file_name
 
-        upserted = vector_store.upsert_chunks(vector_inputs, batch_size=UPSERT_BATCH_SIZE)
-        print(f"Upserted {upserted} vectors into Qdrant collection '{collection_name}'.")
-
-        for doc_id, count in chunks_by_doc.items():
+            vector_store.upsert_chunks(items=items, batch_size=100)
             catalog.update_document_status(doc_id, status="indexed")
-            print(f"  [INDEXED] {doc_names[doc_id]} ({count} chunks)")
+            print(f"  [OK] {file_name} -> indexed {len(items)} chunks")
 
         print("Document status summary:", catalog.summary_counts())
-        print(f"Total points in Qdrant '{collection_name}': {vector_store.count()}")
     finally:
         catalog.close()
 

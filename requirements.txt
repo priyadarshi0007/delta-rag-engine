@@ -5,3 +5,7 @@ pydantic-settings>=2.0.0
 pydantic>=2.0.0
 pypdf>=4.0.0
 python-dotenv>=1.0.0
+python-docx>=0.8.11
+sentence-transformers>=2.2.0
+streamlit
+python-pptx
