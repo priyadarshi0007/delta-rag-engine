@@ -1,17 +1,75 @@
+# Environment & Secrets
 .env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.crt
+
+# Python
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
 .Python
+*.egg
 *.egg-info/
 dist/
 build/
+
+# Virtual Environments
 .venv/
 venv/
-.DS_Store
+ENV/
+env/
+
+# IDE & Editor
 .vscode/launch.json
-storage/qdrant_local/
+.vscode/settings.local.json
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+
+# Data & Storage (Local-only, never commit)
 data/raw/
+storage/qdrant_local/
+storage/qdrant/
+storage/catalog.duckdb
+storage/*.duckdb
+storage/eval_report.json
 *.sqlite
 *.db
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+
+# Type Checking & Linting
+.mypy_cache/
+.ruff_cache/
+.pylint.d/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Logs
+*.log
+logs/
+*.log.*
+
+# Temporary Files
+*.tmp
+*.temp
+*.bak
+*.swp
