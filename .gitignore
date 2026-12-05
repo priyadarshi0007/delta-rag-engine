@@ -38,7 +38,11 @@ env/
 Thumbs.db
 
 # Data & Storage (Local-only, never commit)
-data/raw/
+# Keep data/raw/ folder structure, but ignore contents (except documentation)
+data/raw/*
+!data/raw/.gitkeep
+!data/raw/README.md
+
 storage/qdrant_local/
 storage/qdrant/
 storage/catalog.duckdb
